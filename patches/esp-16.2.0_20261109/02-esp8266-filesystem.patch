@@ -922,7 +922,23 @@ index 304d5896..cf1890bd 100644
    {
      namespace fs = std::filesystem;
      namespace posix = fs::__gnu_posix;
-@@ -627,27 +701,29 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+@@ -550,7 +624,15 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+       oflag |= O_TRUNC;
+     else
+       oflag |= O_EXCL;
++#if (defined _GLIBCXX_USE_FCHMOD && ! defined _GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    || (defined _GLIBCXX_USE_FCHMODAT && ! defined _GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    || defined _GLIBCXX_USE_CHMOD \
++    || defined _GLIBCXX_FILESYSTEM_IS_WINDOWS
+     CloseFD out = { posix::open(to, oflag, S_IWUSR) };
++#else
++    CloseFD out = { posix::open(to, oflag,
++				S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH) };
++#endif
+     if (out.fd == -1)
+       {
+ 	if (errno == EEXIST && options.skip)
+@@ -627,27 +709,29 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
  	return true;
        }
  

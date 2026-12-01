@@ -228,6 +228,24 @@ struct InvariantScope {
   ~InvariantScope() noexcept {
     g_enforce_single_dir_invariant = false;
     g_enforce_no_double_slash = false;
+    const bool ok = (g_open_dir_count == 0) &&
+                    (g_double_closedir_count == 0) &&
+                    (g_unknown_closedir_count == 0) &&
+                    (g_double_slash_violations == 0) &&
+                    (!check_single_dir ||
+                     (g_max_open_dir_count <= 1 &&
+                      g_dir_limit_violations == 0 &&
+                      g_zero_dir_mutator_violations == 0));
+    if (!ok) {
+      std::fprintf(stderr,
+                   "InvariantScope failed: open_dir_count=%zu max_open_dir_count=%zu "
+                   "double_closedir=%zu unknown_closedir=%zu double_slash=%zu "
+                   "dir_limit=%zu zero_dir_mutator=%zu check_single_dir=%d\n",
+                   g_open_dir_count, g_max_open_dir_count,
+                   g_double_closedir_count, g_unknown_closedir_count,
+                   g_double_slash_violations, g_dir_limit_violations,
+                   g_zero_dir_mutator_violations, check_single_dir ? 1 : 0);
+    }
     assert(g_open_dir_count == 0);
     assert(g_double_closedir_count == 0);
     assert(g_unknown_closedir_count == 0);
@@ -406,7 +424,12 @@ void write_bytes(const fs::path& p, std::size_t n, unsigned char seed) {
     assert(!ec);
   }
   std::ofstream out(p, std::ios::binary | std::ios::trunc);
-  assert(out.is_open());
+  if (!out.is_open()) {
+    const int err = errno;
+    std::fprintf(stderr, "write_bytes: failed to open '%s': errno=%d (%s)\n",
+                 p.c_str(), err, std::strerror(err));
+    assert(out.is_open());
+  }
   std::vector<char> buf(n);
   for (std::size_t i = 0; i < n; ++i) {
     buf[i] = static_cast<char>((seed + i * 31) & 0xff);
@@ -420,7 +443,12 @@ void write_bytes(const fs::path& p, std::size_t n, unsigned char seed) {
 
 std::string read_bytes(const fs::path& p) {
   std::ifstream in(p, std::ios::binary);
-  assert(in.is_open());
+  if (!in.is_open()) {
+    const int err = errno;
+    std::fprintf(stderr, "read_bytes: failed to open '%s': errno=%d (%s)\n",
+                 p.c_str(), err, std::strerror(err));
+    assert(in.is_open());
+  }
   return std::string(std::istreambuf_iterator<char>(in),
                      std::istreambuf_iterator<char>());
 }
@@ -939,6 +967,7 @@ void test_group_3_copy_file(const fs::path& root) {
     InvariantScope scope;
     assert(fs::copy_file(s, d, fs::copy_options::none, ec));
     assert(!ec);
+    assert(::access(d.c_str(), R_OK) == 0);
     assert(read_bytes(d) == read_bytes(s));
   }
 
@@ -953,6 +982,7 @@ void test_group_3_copy_file(const fs::path& root) {
     g_fail_malloc_512 = false;
     assert(ok);
     assert(!ec);
+    assert(::access(d.c_str(), R_OK) == 0);
     assert(g_oom_512_triggered > 0);
     assert(read_bytes(d) == read_bytes(s));
   }
@@ -1138,6 +1168,7 @@ void test_group_6_recursive_dir_iter(const fs::path& root) {
 } // namespace
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   TempRoot temp;
   run_startup_canary(temp.root);
   test_group_1_copy(temp.root);
