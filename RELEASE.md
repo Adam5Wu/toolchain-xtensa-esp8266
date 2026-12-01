@@ -11,9 +11,10 @@ All distributed binaries for `toolchain-xtensa-esp8266` are built exclusively on
 
 Both entrypoints invoke `.github/workflows/_build.yml`, which:
 1. Fetches and SHA-256-verifies upstream Espressif `esp-16.2.0_20261109` (`x86_64-linux-gnu` and `esp8266-multilib`).
-2. Builds all 8 `libstdc++-v3` variants (`{newlib, newlib-nano} x {rtti, no-rtti} x {exceptions, no-exceptions}`) in parallel via `scripts/build_libstdcxx_variant.sh`.
-3. Builds patched `newlib-nano` (`libc_nano.a`) in parallel via `scripts/build_newlib_nano.sh`.
-4. Asserts cross-variant byte-identical `bits/c++config.h` per RTTI slot, ensures regular files only (no symlinks), packs `esp8266-custom-multilib.tar.xz` deterministically, and assembles the pruned Windows x64 archive via `scripts/build_package.py`.
+2. Runs the parallel `test-fs-host` job (`scripts/test_fs_host.sh`), compiling patched `fs_ops.cc`/`fs_dir.cc` natively with ESP8266 macro parity and `-Wl,--wrap=*` syscall/OOM interceptors.
+3. Builds all 8 `libstdc++-v3` variants (`{newlib, newlib-nano} x {rtti, no-rtti} x {exceptions, no-exceptions}`) in parallel via `scripts/build_libstdcxx_variant.sh`.
+4. Builds patched `newlib-nano` (`libc_nano.a`) in parallel via `scripts/build_newlib_nano.sh`.
+5. Asserts cross-variant byte-identical `bits/c++config.h` per RTTI slot, ensures regular files only (no symlinks), packs `esp8266-custom-multilib.tar.xz` deterministically, and assembles the pruned Windows x64 archive via `scripts/build_package.py`.
 
 `release.yml` additionally checks out full history (`fetch-depth: 0`), enforces `git merge-base --is-ancestor "$GITHUB_SHA" origin/main` (rejecting stray tags on `dev`), and verifies `${GITHUB_REF_NAME#v}` matches `.version` in `package.json`.
 
@@ -23,9 +24,14 @@ Both entrypoints invoke `.github/workflows/_build.yml`, which:
 - **`no-exceptions` unwind check**: zero `.eh_frame` and `.gcc_except_table` sections in both `libstdc++.a` and `libsupc++.a` (verified before and after `--strip-debug --enable-deterministic-archives`).
 - **`atomicity.o` symbol check**: zero `class_type_info`, `__cxa_guard`, `__cxa_throw`, or `pthread_mutex` references; defines `T __atomic_compare_exchange_4` with zero `__esp8266_atomic_compare_exchange_4` symbol leakage.
 - **`new_handler.o` symbol & section check**: zero `pthread_mutex`, `__cxa_guard`, `abort`, `_GLOBAL__sub_I_`, `_GLOBAL__sub_D_`, or `__gnu_cxx::__mutex` symbols and zero `.ctors`/`.dtors`/`.init_array`/`.fini_array` sections in both `libstdc++.a` and `libsupc++.a`; defines `std::nothrow`, `std::set_new_handler`, and `std::get_new_handler`.
-- **Filesystem object check**: zero `chmod`, `basic_file`, `ZNSo`, `use_facet`, or `pthread_mutex` references in `(cow-)fs_{dir,ops,path}.o`.
+- **Filesystem object check**: zero `chmod`, `basic_file`, `ZNSo`, `use_facet`, or `pthread_mutex` references in `(cow-)fs_{dir,ops,path}.o`; zero self-recursive relocations in `fs::copy` helpers (`(cow-)fs_ops.o`); zero `deque`/`Deque` symbols in `(cow-)fs_ops.o` and `(cow-)fs_dir.o`; zero `operator new`/`std::nothrow`/`new_handler` relocations in `do_copy_file*`; and Xtensa Call0 single-frame + call-chain stack bounds verified for both `-Os` and `-O2`.
 - **`bits/c++config.h` ABI parity**: `_GLIBCXX_HAVE_ATOMIC_LOCK_POLICY` is `1`; `_GLIBCXX_USE_CHMOD`, `_GLIBCXX_USE_CHDIR`, `_GLIBCXX_USE_GETCWD`, and `_GLIBCXX_HAVE_SYS_STATVFS_H` are unset; strict allowlisted `diff -u` against stock `bits/c++config.h`.
-- **C++23 smoke links**: compiles and links `-std=gnu++23 -Wl,--gc-sections` tests exercising `std::filesystem` (`path`, `directory_iterator`, `copy_file`, `remove_all`), `std::shared_ptr`, and `std::weak_ptr::lock()`, plus `smoke_nostring`, `smoke_shared`, `smoke_nothrow`, and `smoke_nothrow_only` (verifying `std::nothrow` strips `set_new_handler`/`get_new_handler`/`__new_handler` under `--gc-sections` and zero unwanted locale/iostream/pthread/syscall objects are pulled).
+- **C++23 smoke links**: compiles and links `-std=gnu++23 -Wl,--gc-sections` tests exercising `std::filesystem` (`path`, `directory_iterator`, `copy_file`, `remove_all`, `copy`, `create_directories`, `canonical`, `weakly_canonical`), `std::shared_ptr`, and `std::weak_ptr::lock()`, plus `smoke_nostring`, `smoke_shared`, `smoke_nothrow`, `smoke_nothrow_only`, `smoke_fs_ops`, `smoke_remove_all`, and `smoke_copy_file` (verifying `std::nothrow` strips `set_new_handler`/`get_new_handler`/`__new_handler` under `--gc-sections`, `fs_ops` symbols retain zero `fs_dir.o` sections and pull zero `recursive_directory_iterator`/`new_handler.o` objects, and zero unwanted locale/iostream/pthread/syscall objects are pulled).
+
+### Host-Native Filesystem Tests (`scripts/test_fs_host.sh`)
+- **ESP8266 macro parity**: stages overridden host `bits/c++config.h` + `bits/largefile-config.h` ahead of system headers with compile-time `#ifdef ... #error` guards proving ESP8266-disabled macros (`_GLIBCXX_USE_CHMOD`, `_GLIBCXX_USE_CHDIR`, `_GLIBCXX_USE_GETCWD`, `_GLIBCXX_HAVE_SYS_STATVFS_H`, `_GLIBCXX_USE_REALPATH`, `_GLIBCXX_USE_COPY_FILE_RANGE`, `_GLIBCXX_USE_SENDFILE`, `_GLIBCXX_HAVE_OPENAT`, `_GLIBCXX_HAVE_UNLINKAT`, `_GLIBCXX_HAVE_FDOPENDIR`, `_GLIBCXX_HAVE_DIRFD`, etc.) are undefined.
+- **Syscall & OOM interceptor checks**: compiles patched `fs_ops.cc`/`fs_dir.cc` directly into `.o` and links with `-Wl,--wrap=*` (`stat`, `lstat`, `opendir`, `readdir`, `closedir`, `open`, `unlink`, `rmdir`, `malloc`), verifying a startup `--wrap` canary and `g_oom_512_triggered > 0` on every OOM test.
+- **6 runtime test groups**: covers `fs::copy`, `fs::remove_all`, `fs::do_copy_file`/`copy_file`, `fs::create_directories`, `fs::canonical`/`weakly_canonical`, and `recursive_directory_iterator` (asserting open `DIR*` count `<= 1` during `copy`/`remove_all`, `0` during `rmdir`/`unlink`/`open`, `0` leaked `DIR*` handles on error, LittleFS zero-inode `equiv_files` parity, `DT_UNKNOWN` `lstat` fallback, and `ENOTDIR` not-found parity).
 
 ### `newlib-nano` (`scripts/build_newlib_nano.sh`)
 - **Exact header parity**: `diff -u` against stock `newlib-nano/xtensa-esp-elf/include/newlib.h` must be empty.
