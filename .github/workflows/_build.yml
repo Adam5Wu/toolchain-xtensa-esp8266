@@ -42,6 +42,15 @@ jobs:
           echo "${LINUX_SHA}  ${LINUX_TC}" | sha256sum -c -
           echo "${ML_SHA}  ${ESP8266_ML}" | sha256sum -c -
 
+  test-fs-host:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host-native filesystem runtime tests
+        run: bash scripts/test_fs_host.sh
+
   build-libstdcxx:
     needs: prep
     runs-on: ubuntu-latest
@@ -106,7 +115,7 @@ jobs:
           retention-days: 1
 
   package:
-    needs: [prep, build-libstdcxx, build-newlib-nano]
+    needs: [prep, test-fs-host, build-libstdcxx, build-newlib-nano]
     runs-on: ubuntu-latest
     outputs:
       pkg_version: ${{ steps.meta.outputs.pkg_version }}

@@ -238,12 +238,321 @@ for lib in "$LIBSTD" "$LIBSUP"; do
   rm -rf "$NH_TMP"
 done
 
-echo "=== Audit 3: (cow-)fs_*.o symbol check ==="
+echo "=== Audit 3: (cow-)fs_*.o symbol, relocation & Call0 stack check ==="
 if xtensa-esp-elf-nm -u "$LIBSTD" | awk '/^(cow-)?fs_(dir|ops|path)\.o:/{p=1} /^$/{p=0} p' | \
     grep -E 'chmod|basic_file|ZNSo|use_facet|pthread_mutex'; then
   echo "ERROR: Unexpected dependency in filesystem objects of $LIBSTD" >&2
   exit 1
 fi
+
+FS_TMP="$WORKDIR/fs_audit"
+rm -rf "$FS_TMP"
+mkdir -p "$FS_TMP"
+LIBSTD_ABS="$(cd "$(dirname "$LIBSTD")" && pwd)/$(basename "$LIBSTD")"
+(cd "$FS_TMP" && xtensa-esp-elf-ar x "$LIBSTD_ABS" fs_ops.o cow-fs_ops.o fs_dir.o cow-fs_dir.o)
+for fsobj in fs_ops.o cow-fs_ops.o fs_dir.o cow-fs_dir.o; do
+  test -f "$FS_TMP/$fsobj" || {
+    echo "ERROR: $fsobj missing from $LIBSTD" >&2
+    exit 1
+  }
+  if xtensa-esp-elf-nm "$FS_TMP/$fsobj" | grep -iE 'deque|Deque'; then
+    echo "ERROR: std::deque symbol found in $fsobj of $LIBSTD" >&2
+    exit 1
+  fi
+done
+
+if ! xtensa-esp-elf-objdump -r "$FS_TMP/fs_ops.o" | awk '
+  /^RELOCATION RECORDS FOR \[.*\]:$/ {
+    sec = $0
+    sub(/^RELOCATION RECORDS FOR \[/, "", sec)
+    sub(/\]:$/, "", sec)
+    in_sec = (sec ~ /^\.(text|literal)(\.(unlikely|cold))?\..*(do_copy_file|do_copy_fd)/)
+    next
+  }
+  in_sec && /(_Znwj|_ZSt7nothrow|new_handler)/ {
+    print "ERROR: Forbidden allocation/new_handler reloc in " sec ": " $0 > "/dev/stderr"
+    bad = 1
+  }
+  END { exit bad ? 1 : 0 }
+'; then
+  exit 1
+fi
+
+xtensa-esp-elf-nm --defined-only "$FS_TMP/fs_ops.o" | grep -qE ' [tT] _ZNSt10filesystem16do_copy_file_bufE' || {
+  echo "ERROR: _ZNSt10filesystem16do_copy_file_bufE not defined in fs_ops.o" >&2
+  exit 1
+}
+xtensa-esp-elf-nm -u "$FS_TMP/cow-fs_ops.o" | grep -qE '^[[:space:]]*U _ZNSt10filesystem16do_copy_file_bufE' || {
+  echo "ERROR: _ZNSt10filesystem16do_copy_file_bufE not undefined in cow-fs_ops.o" >&2
+  exit 1
+}
+if xtensa-esp-elf-nm --defined-only "$FS_TMP/cow-fs_ops.o" | grep -q 'do_copy_file_buf'; then
+  echo "ERROR: do_copy_file_buf unexpectedly defined in cow-fs_ops.o" >&2
+  exit 1
+fi
+
+for fsobj in fs_ops.o cow-fs_ops.o; do
+  if ! xtensa-esp-elf-objdump -r "$FS_TMP/$fsobj" | awk -v obj="$fsobj" '
+    function base_role(s) {
+      if (s !~ /^(\.text(\.(unlikely|cold))?\.|_ZN)/) return ""
+      if (s ~ /filesystem4copyE/) {
+        if (s ~ /RSt10error_code/) return "copy4"
+        return "copy3"
+      }
+      if (s ~ /copy_entry_link_op/) return "copy_entry_link_op"
+      if (s ~ /copy_file_into_dir/) return "copy_file_into_dir"
+      if (s ~ /read_dir_names/) return "read_dir_names"
+      if (s ~ /copy_entry/) return "copy_entry"
+      return ""
+    }
+    /^RELOCATION RECORDS FOR \[.*\]:$/ {
+      sec = $0
+      sub(/^RELOCATION RECORDS FOR \[/, "", sec)
+      sub(/\]:$/, "", sec)
+      role = ""
+      if (sec ~ /^\.(text|literal)(\.(unlikely|cold))?\..*(filesystem4copyE|copy_entry|read_dir_names|copy_file_into_dir|copy_entry_link_op)/) {
+        role = base_role(sec)
+      }
+      next
+    }
+    role != "" && $2 ~ /^R_XTENSA_(SLOT0_OP|32_ABS|ASM_EXPAND)$/ {
+      rtype = $2
+      tgt = $3
+      tgt_base = tgt
+      sub(/\+0x[0-9a-fA-F]+$/, "", tgt_base)
+      trole = base_role(tgt_base)
+
+      if (rtype == "R_XTENSA_SLOT0_OP") {
+        if (tgt_base ~ /^_ZNSt10filesystem4copyE/ && !(role == "copy3" && trole == "copy4")) {
+          print "ERROR (" obj "): Forbidden SLOT0_OP reloc in " sec " -> " tgt > "/dev/stderr"
+          bad = 1
+        } else if (trole != "" && trole != role && !(role == "copy3" && trole == "copy4")) {
+          print "ERROR (" obj "): Forbidden cross-helper SLOT0_OP reloc in " sec " -> " tgt > "/dev/stderr"
+          bad = 1
+        }
+      } else {
+        if (tgt_base == sec) {
+          print "ERROR (" obj "): Self-section " rtype " reloc in " sec " -> " tgt > "/dev/stderr"
+          bad = 1
+        }
+        if (role == "copy3") {
+          if (trole == "copy3") {
+            print "ERROR (" obj "): Self-recursive copy3 reloc in " sec " -> " tgt > "/dev/stderr"
+            bad = 1
+          }
+        } else {
+          if (tgt_base ~ /^_ZNSt10filesystem4copyE/ || trole == "copy3" || trole == "copy4" || trole == role) {
+            print "ERROR (" obj "): Recursive/cyclic " rtype " reloc in " sec " -> " tgt > "/dev/stderr"
+            bad = 1
+          }
+          if ((role == "read_dir_names" || role == "copy_file_into_dir" || role == "copy_entry_link_op") && trole == "copy_entry") {
+            print "ERROR (" obj "): Cyclic back-edge to copy_entry in " sec " -> " tgt > "/dev/stderr"
+            bad = 1
+          }
+        }
+      }
+    }
+    END { exit bad ? 1 : 0 }
+  '; then
+    exit 1
+  fi
+
+  if ! xtensa-esp-elf-objdump -d "$FS_TMP/$fsobj" | awk -v obj="$fsobj" -v opt="$OPT_FLAG" '
+    BEGIN {
+      split("", tot)
+      split("", seen)
+    }
+    function base_role(s) {
+      if (s !~ /^(\.text(\.(unlikely|cold))?\.|_ZN)/) return ""
+      if (s ~ /filesystem4copyE/) {
+        if (s ~ /RSt10error_code/) return "copy4"
+        return "copy3"
+      }
+      if (s ~ /copy_entry_link_op/) return "copy_entry_link_op"
+      if (s ~ /copy_file_into_dir/) return "copy_file_into_dir"
+      if (s ~ /read_dir_names/) return "read_dir_names"
+      if (s ~ /copy_entry/) return "copy_entry"
+      return ""
+    }
+    function parse_imm(s,    i, c, v, hx) {
+      if (s ~ /^-?[0-9]+$/) return s + 0
+      if (s ~ /^0x[0-9a-fA-F]+$/) {
+        hx = tolower(substr(s, 3))
+        v = 0
+        for (i = 1; i <= length(hx); i++) {
+          c = index("0123456789abcdef", substr(hx, i, 1)) - 1
+          v = v * 16 + c
+        }
+        if (v >= 2147483648) v -= 4294967296
+        return v
+      }
+      return "NAN"
+    }
+    function base_fn(fn,    b) {
+      b = fn
+      sub(/(\.|\$)(part|constprop|isra|cold|unlikely).*$/, "", b)
+      return b
+    }
+    function record_fn(    bf) {
+      if (cur_fn == "") return
+      if (unparsed != "") {
+        print "ERROR (" obj "): Unparsed stack-adjust in " cur_fn ": " unparsed > "/dev/stderr"
+        bad = 1
+      }
+      if (has_call && frame == 0) {
+        print "ERROR (" obj "): Non-leaf function with 0-byte parsed frame: " cur_fn > "/dev/stderr"
+        bad = 1
+      }
+      bf = base_fn(cur_fn)
+      tot[bf] += frame
+      seen[bf]++
+    }
+    /^[0-9a-fA-F]+ <[^>]+>:$/ {
+      fn = $2
+      sub(/^</, "", fn)
+      sub(/>:$/, "", fn)
+      if (fn ~ /[-+]0x[0-9a-fA-F]+$/) next
+      record_fn()
+      cur_fn = fn
+      role = base_role(cur_fn)
+      insn_idx = 0
+      frame = 0
+      has_call = 0
+      unparsed = ""
+      split("", regval)
+      next
+    }
+    cur_fn != "" && /^[[:space:]]*[0-9a-fA-F]+:/ {
+      if ($0 ~ /[[:space:]](call0|callx0)[[:space:]]/) has_call = 1
+      if ($0 ~ /[[:space:]]call0[[:space:]]/ && role != "" && match($0, /<[^>]+>/)) {
+        call_sym = substr($0, RSTART + 1, RLENGTH - 2)
+        if (call_sym !~ /[-+]0x[0-9a-fA-F]+$/) {
+          trole = base_role(call_sym)
+          if (trole != "" && !(role == "copy3" && trole == "copy4")) {
+            print "ERROR (" obj "): Forbidden direct call0 in " cur_fn " -> " call_sym > "/dev/stderr"
+            bad = 1
+          }
+        }
+      }
+      if (insn_idx < 16) {
+        insn_idx++
+        line = $0
+        sub(/^[[:space:]]*[0-9a-fA-F]+:[[:space:]]+[0-9a-fA-F]+[[:space:]]+/, "", line)
+        gsub(/#.*/, "", line)
+        gsub(/[[:space:]]+$/, "", line)
+        n = split(line, tok, /[[:space:],]+/)
+        op = tok[1]
+        if ((op == "movi" || op == "movi.n") && n >= 3) {
+          v = parse_imm(tok[3])
+          if (v != "NAN") regval[tok[2]] = v
+        } else if (op == "l32r" && n >= 2) {
+          regval[tok[2]] = "L32R"
+        } else if ((op == "addi" || op == "addmi") && n >= 4 && tok[2] == "a1" && tok[3] == "a1") {
+          v = parse_imm(tok[4])
+          if (v == "NAN") {
+            unparsed = line
+          } else if (v < 0) {
+            frame += (-v)
+          }
+        } else if ((op == "add" || op == "add.n") && n >= 4 && tok[2] == "a1") {
+          r = ""
+          if (tok[3] == "a1") r = tok[4]
+          else if (tok[4] == "a1") r = tok[3]
+          if (r != "") {
+            if ((r in regval) && regval[r] != "L32R" && regval[r] != "NAN" && (regval[r] + 0) < 0) {
+              frame += (-(regval[r] + 0))
+            } else {
+              unparsed = line
+            }
+          }
+        } else if (op == "sub" && n >= 4 && tok[2] == "a1" && tok[3] == "a1") {
+          r = tok[4]
+          if (!(frame > 0 && (r in regval) && (regval[r] ~ /^-?[0-9]+$/) && (regval[r] + 0) < 0)) {
+            unparsed = line
+          }
+        }
+      }
+    }
+    function find_sum(pat, excl,    k, s, c) {
+      s = 0; c = 0
+      for (k in tot) {
+        if (k ~ pat && (excl == "" || k !~ excl)) {
+          s += tot[k]
+          c += seen[k]
+        }
+      }
+      last_seen = c
+      return s
+    }
+    function check_max(label, pat, excl, limit, req,    v) {
+      v = find_sum(pat, excl)
+      if (req && last_seen == 0) {
+        print "ERROR (" obj "): Required function missing for Call0 audit: " label > "/dev/stderr"
+        bad = 1
+        return 0
+      }
+      printf "  [%s] %-42s %3d B (limit %3d B, seen %d)\n", obj, label, v, limit, last_seen
+      if (v > limit) {
+        print "ERROR (" obj "): Stack ceiling exceeded for " label ": " v " B > " limit " B" > "/dev/stderr"
+        bad = 1
+      }
+      return v
+    }
+    END {
+      record_fn()
+      if (bad) exit 1
+      is_o2 = (opt == "-O2")
+
+      if (obj == "fs_ops.o") {
+        f_dcf  = check_max("do_copy_file", "^_ZNSt10filesystem12do_copy_fileE", "", 64, 1)
+        f_buf  = check_max("do_copy_file_buf", "^_ZNSt10filesystem16do_copy_file_bufE", "", (is_o2 ? 288 : 256), 1)
+        f_fd   = check_max("do_copy_fd", "^_ZNSt10filesystemL?10do_copy_fdE", "", 64, 1)
+                 check_max("do_copy_fd_stack_fallback", "^_ZNSt10filesystemL?25do_copy_fd_stack_fallbackE", "", 112, 1)
+
+        lim_dcf_pair = is_o2 ? 336 : 304
+        if (f_dcf + f_buf > lim_dcf_pair) {
+          print "ERROR (" obj "): do_copy_file + do_copy_file_buf = " (f_dcf + f_buf) " B > " lim_dcf_pair " B" > "/dev/stderr"
+          bad = 1
+        }
+        if (f_dcf + f_buf + f_fd > 368) {
+          print "ERROR (" obj "): do_copy_file hot chain (+ do_copy_fd) = " (f_dcf + f_buf + f_fd) " B > 368 B" > "/dev/stderr"
+          bad = 1
+        }
+      }
+
+      f_copy = check_max("fs::copy (4-arg ec)", "^_ZNSt10filesystem4copyE.*RSt10error_code$", "", 192, 1)
+      f_cent = check_max("copy_entry", "^_ZN12_GLOBAL__N_1L?10copy_entryE", "", 304, 1)
+      f_rdn  = check_max("read_dir_names", "^_ZN12_GLOBAL__N_1L?14read_dir_namesE", "", 112, 1)
+               check_max("copy_file_into_dir", "^_ZN12_GLOBAL__N_1L?18copy_file_into_dirE", "", 112, 1)
+               check_max("copy_entry_link_op", "^_ZN12_GLOBAL__N_1L?18copy_entry_link_opE", "", 96, 1)
+      if (f_copy + f_cent > 464) {
+        print "ERROR (" obj "): fs::copy + copy_entry = " (f_copy + f_cent) " B > 464 B" > "/dev/stderr"
+        bad = 1
+      }
+      if (f_copy + f_rdn > 272) {
+        print "ERROR (" obj "): fs::copy + read_dir_names = " (f_copy + f_rdn) " B > 272 B" > "/dev/stderr"
+        bad = 1
+      }
+
+      f_rma  = check_max("fs::remove_all (2-arg ec)", "^_ZNSt10filesystem10remove_allE.*RSt10error_code$", "", 64, 1)
+      f_rmai = check_max("remove_all_impl", "^_ZN12_GLOBAL__N_1L?15remove_all_implE", "", (is_o2 ? 256 : 240), 1)
+      lim_rma = is_o2 ? 288 : 256
+      if (f_rma + f_rmai > lim_rma) {
+        print "ERROR (" obj "): remove_all + remove_all_impl = " (f_rma + f_rmai) " B > " lim_rma " B" > "/dev/stderr"
+        bad = 1
+      }
+
+      check_max("fs::create_directories (2-arg ec)", "^_ZNSt10filesystem18create_directoriesE.*RSt10error_code$", "", (is_o2 ? 272 : 224), 1)
+      check_max("fs::canonical (2-arg ec)", "^_ZNSt10filesystem9canonicalE.*RSt10error_code$", "", (is_o2 ? 304 : 256), 1)
+      check_max("fs::weakly_canonical (2-arg ec)", "^_ZNSt10filesystem16weakly_canonicalE.*RSt10error_code$", "", 192, 1)
+
+      exit bad ? 1 : 0
+    }
+  '; then
+    exit 1
+  fi
+done
+rm -rf "$FS_TMP"
 
 echo "=== Audit 3b: format.o _M_dispose symbol check ==="
 if xtensa-esp-elf-nm --defined-only "$LIBSTD" | awk '/^format\.o:/{p=1; next} /^$/ || /^[^[:space:]].*:$/{p=0} p' | \
@@ -685,6 +994,178 @@ if [[ "$EXCEPTIONS" == "no-exceptions" ]]; then
     exit 1
   fi
 fi
+
+echo "=== Audit 6e: iterative fs_ops smoke links (GC fs_dir.o, zero deque/new_handler) ==="
+cat > "$SMOKE_DIR/smoke_fs_ops.cpp" <<'EOF'
+#include <cstdlib>
+#include <filesystem>
+#include <new>
+#include <system_error>
+
+void* operator new(std::size_t s) { return std::malloc(s ? s : 1); }
+void* operator new[](std::size_t s) { return std::malloc(s ? s : 1); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+int main(int argc, char**) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path p("/tmp/fs_ops_a/b");
+  fs::path q("/tmp/fs_ops_dst");
+  (void)fs::create_directories(p, ec);
+  (void)fs::canonical(p, ec);
+  (void)fs::weakly_canonical(p, ec);
+  fs::copy(p, q, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+  auto n = fs::remove_all(p, ec);
+  if (argc > 1) {
+    (void)fs::create_directories(p);
+    (void)fs::canonical(p);
+    (void)fs::weakly_canonical(p);
+    fs::copy(p, q, fs::copy_options::recursive);
+    n += fs::remove_all(p);
+  }
+  return static_cast<int>(n) + ec.value();
+}
+EOF
+
+cat > "$SMOKE_DIR/smoke_remove_all.cpp" <<'EOF'
+#include <cstdlib>
+#include <filesystem>
+#include <new>
+#include <system_error>
+
+void* operator new(std::size_t s) { return std::malloc(s ? s : 1); }
+void* operator new[](std::size_t s) { return std::malloc(s ? s : 1); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+int main(int argc, char**) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path p("/tmp/fs_rm_a/b");
+  auto n = fs::remove_all(p, ec);
+  if (argc > 1) {
+    n += fs::remove_all(p);
+  }
+  return static_cast<int>(n) + ec.value();
+}
+EOF
+
+cat > "$SMOKE_DIR/smoke_copy_file.cpp" <<'EOF'
+#include <cstdlib>
+#include <filesystem>
+#include <new>
+#include <system_error>
+
+void* operator new(std::size_t s) { return std::malloc(s ? s : 1); }
+void* operator new[](std::size_t s) { return std::malloc(s ? s : 1); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+int main(int argc, char**) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path p("/tmp/fs_cf_src");
+  fs::path q("/tmp/fs_cf_dst");
+  bool ok = fs::copy_file(p, q, fs::copy_options::overwrite_existing, ec);
+  if (argc > 1) {
+    ok = ok && fs::copy_file(p, q, fs::copy_options::overwrite_existing);
+  }
+  return (ok ? 0 : 1) + ec.value();
+}
+EOF
+
+for t in smoke_fs_ops smoke_remove_all smoke_copy_file; do
+  xtensa-esp-elf-g++ -mdynconfig=xtensa_esp8266.so -mlongcalls -mtext-section-literals \
+    -std=gnu++23 "$OPT_FLAG" $RTTI_FLAGS $EXCEPT_FLAGS -ffunction-sections -fdata-sections \
+    -isystem "$BUILD_DIR/include/xtensa-esp-elf" \
+    -isystem "$BUILD_DIR/include" \
+    $INC_EXTRA \
+    -c "$SMOKE_DIR/${t}.cpp" -o "$SMOKE_DIR/${t}.o"
+
+  xtensa-esp-elf-g++ -mdynconfig=xtensa_esp8266.so -mlongcalls -mtext-section-literals \
+    $RTTI_FLAGS $EXCEPT_FLAGS \
+    -L"$SMOKE_DIR/lib" -L"$LIB_ROOT/$RTTI_SUB" \
+    -specs=nosys.specs -Wl,--gc-sections -Wl,-T,"$SMOKE_DIR/smoke.ld" -Wl,-Map="$SMOKE_DIR/${t}.map" \
+    "$SMOKE_DIR/${t}.o" "$SMOKE_DIR/smoke_stubs.o" \
+    -o "$SMOKE_DIR/${t}.elf"
+
+  grep -q "$SMOKE_DIR/lib/libstdc++.a" "$SMOKE_DIR/${t}.map" || {
+    echo "ERROR: ${t} link did not use newly built libstdc++.a" >&2
+    exit 1
+  }
+  if awk '/^Archive member included/{p=1} /^Allocating common/{p=0} p' "$SMOKE_DIR/${t}.map" | \
+      grep -E "$BANNED_FS_OBJS"; then
+    echo "ERROR: Unwanted object pulled in ${t} link" >&2
+    exit 1
+  fi
+  if ! awk '
+    /^Linker script and memory map/{in_map=1; next}
+    in_map && /^OUTPUT\(/{in_map=0}
+    in_map && /^\./ { out_sec = $1 }
+    in_map && /\((cow-)?fs_dir\.o\)$/ {
+      if (out_sec ~ /^\.debug/) next
+      sz = ""
+      for (i = 2; i <= NF; i++) {
+        if ($(i-1) ~ /^0x[0-9a-fA-F]+$/ && $i ~ /^0x[0-9a-fA-F]+$/ && (i + 1) <= NF && $(i + 1) ~ /\((cow-)?fs_dir\.o\)$/) {
+          sz = $i
+          break
+        }
+      }
+      if (sz != "" && sz !~ /^0x0+$/) {
+        print "ERROR: Non-zero fs_dir.o section retained after --gc-sections in '"${t}"': " $0 > "/dev/stderr"
+        bad = 1
+      }
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$SMOKE_DIR/${t}.map"; then
+    exit 1
+  fi
+  if xtensa-esp-elf-nm --defined-only "$SMOKE_DIR/${t}.elf" | \
+      grep -E 'directory_iterator|recursive_directory_iterator|deque|Deque|new_handler|_ZSt7nothrow'; then
+    echo "ERROR: Forbidden filesystem/deque/new_handler symbol retained in ${t}.elf" >&2
+    exit 1
+  fi
+  if [[ "$EXCEPTIONS" == "no-exceptions" ]]; then
+    if awk '/^Archive member included/{p=1} /^Allocating common/{p=0} p' "$SMOKE_DIR/${t}.map" | \
+        grep -E "$BANNED_NOEXC_OBJS"; then
+      echo "ERROR: pthread or EH object pulled in no-exceptions ${t} link" >&2
+      exit 1
+    fi
+    if xtensa-esp-elf-nm --defined-only "$SMOKE_DIR/${t}.elf" | \
+        grep -E '_GLOBAL__sub_I_|_GLOBAL__sub_D_|pthread_mutex|get_mutex|__cxa_guard_acquire|__cxa_throw'; then
+      echo "ERROR: Unexpected ctor / pthread / guard / throw symbol in no-exceptions ${t}.elf" >&2
+      exit 1
+    fi
+    CTORS_HEX=$(xtensa-esp-elf-readelf -S "$SMOKE_DIR/${t}.elf" | awk '/\.ctors /{for(i=1;i<=NF;i++) if($i=="PROGBITS") {print $(i+3); exit}}')
+    if [[ -n "${CTORS_HEX:-}" && $((16#$CTORS_HEX)) -gt 8 ]]; then
+      echo "ERROR: .ctors size (0x${CTORS_HEX} > 8 B) in no-exceptions ${t}.elf" >&2
+      exit 1
+    fi
+  fi
+  if [[ "$RTTI" == "no-rtti" && "$EXCEPTIONS" == "no-exceptions" ]]; then
+    if awk '/^Archive member included/{p=1} /^Allocating common/{p=0} p' "$SMOKE_DIR/${t}.map" | \
+        grep -E 'class_type_info\.o|si_class_type_info\.o|eh_personality\.o|eh_throw\.o'; then
+      echo "ERROR: RTTI or EH object pulled in no-rtti/no-exceptions ${t} link" >&2
+      exit 1
+    fi
+    if xtensa-esp-elf-readelf -S "$SMOKE_DIR/${t}.elf" | grep -E '\.gcc_except_table'; then
+      echo "ERROR: .gcc_except_table found in no-rtti/no-exceptions ${t}.elf" >&2
+      exit 1
+    fi
+    EH_HEX=$(xtensa-esp-elf-readelf -S "$SMOKE_DIR/${t}.elf" | awk '/\.eh_frame /{for(i=1;i<=NF;i++) if($i=="PROGBITS") {print $(i+3); exit}}')
+    if [[ -n "${EH_HEX:-}" && $((16#$EH_HEX)) -gt 4 ]]; then
+      echo "ERROR: .eh_frame size (0x${EH_HEX} > 4 B crtend terminator) in no-rtti/no-exceptions ${t}.elf" >&2
+      exit 1
+    fi
+  fi
+done
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR/bits"

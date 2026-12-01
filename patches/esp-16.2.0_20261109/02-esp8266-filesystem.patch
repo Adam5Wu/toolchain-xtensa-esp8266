@@ -1,16 +1,28 @@
 diff --git a/libstdc++-v3/src/c++17/fs_dir.cc b/libstdc++-v3/src/c++17/fs_dir.cc
-index f6860e2..69951ef 100644
+index f6860e26..a547b656 100644
 --- a/libstdc++-v3/src/c++17/fs_dir.cc
 +++ b/libstdc++-v3/src/c++17/fs_dir.cc
-@@ -32,6 +32,7 @@
+@@ -30,8 +30,10 @@
+ #include <filesystem>
+ #include <utility>
  #include <stack>
++#include <vector>
  #include <string.h>
  #include <errno.h>
 +#include <unistd.h>
  #define _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM namespace filesystem {
  #define _GLIBCXX_END_NAMESPACE_FILESYSTEM }
  #include "../filesystem/dir-common.h"
-@@ -160,7 +161,17 @@ struct fs::_Dir : _Dir_base
+@@ -59,7 +61,7 @@ struct fs::_Dir : _Dir_base
+ 
+   _Dir(_Dir_base&& d, const path& p) : _Dir_base(std::move(d)), path(p) { }
+ 
+-  _Dir(_Dir&&) = default;
++  _Dir(_Dir&&) noexcept = default;
+ 
+   // Returns false when the end of the directory entries is reached.
+   // Reports errors by setting ec.
+@@ -160,7 +162,17 @@ struct fs::_Dir : _Dir_base
  	return true;
        }
  #else
@@ -29,7 +41,17 @@ index f6860e2..69951ef 100644
  #endif
    }
  
-@@ -502,6 +513,11 @@ fs::recursive_directory_iterator::__erase(error_code* ecptr)
+@@ -258,7 +270,8 @@ fs::directory_iterator::increment(error_code& ec)
+   return *this;
+ }
+ 
+-struct fs::recursive_directory_iterator::_Dir_stack : std::stack<_Dir>
++struct fs::recursive_directory_iterator::_Dir_stack
++  : std::stack<_Dir, std::vector<_Dir>>
+ {
+   _Dir_stack(directory_options opts, _Dir&& dir)
+   : options(opts), pending(true)
+@@ -502,6 +515,11 @@ fs::recursive_directory_iterator::__erase(error_code* ecptr)
  	      if (!ec)
  		{
  		  // Directory is empty so we can remove it.
@@ -42,18 +64,462 @@ index f6860e2..69951ef 100644
  		    break; // Success
  		}
 diff --git a/libstdc++-v3/src/c++17/fs_ops.cc b/libstdc++-v3/src/c++17/fs_ops.cc
-index 454962c..804ea72 100644
+index 454962c7..1e8c5487 100644
 --- a/libstdc++-v3/src/c++17/fs_ops.cc
 +++ b/libstdc++-v3/src/c++17/fs_ops.cc
-@@ -35,7 +35,6 @@
+@@ -35,12 +35,18 @@
  #include <bits/largefile-config.h>
  #include <filesystem>
  #include <functional>
 -#include <ostream>
- #include <stack>
+-#include <stack>
++#include <vector>
++#include <algorithm>
  #include <stdlib.h>
  #include <stdio.h>
-@@ -873,6 +872,18 @@ fs::equiv_files([[maybe_unused]] const char_type* p1, const stat_type& st1,
+ #include <errno.h>
+ #include <limits.h>  // PATH_MAX
++#if !defined(_GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    && defined(_GLIBCXX_HAVE_DIRENT_H) \
++    && defined(_GLIBCXX_HAVE_UNISTD_H) && !defined(__AVR__)
++# include <string.h>
++# include <unistd.h>
++#endif
+ #ifdef _GLIBCXX_HAVE_FCNTL_H
+ # include <fcntl.h>  // AT_FDCWD, AT_SYMLINK_NOFOLLOW
+ #endif
+@@ -192,7 +198,7 @@ fs::canonical(const path& p, error_code& ec)
+     }
+ #endif
+ 
+-  if (!exists(pa, ec))
++  if (!exists(status(pa, ec)) || ec)
+     {
+       if (!ec)
+ 	ec = make_error_code(std::errc::no_such_file_or_directory);
+@@ -202,16 +208,20 @@ fs::canonical(const path& p, error_code& ec)
+ 
+   result = pa.root_path();
+ 
+-  deque<path> cmpts;
+-  for (auto& f : pa.relative_path())
+-    cmpts.push_back(f);
++  std::vector<path> cmpts;
++  {
++    const path rel = pa.relative_path();
++    for (auto& f : rel)
++      cmpts.push_back(f);
++    std::reverse(cmpts.begin(), cmpts.end());
++  }
+ 
+   int max_allowed_symlinks = 40;
+ 
+   while (!cmpts.empty() && !ec)
+     {
+-      path f = std::move(cmpts.front());
+-      cmpts.pop_front();
++      path f = std::move(cmpts.back());
++      cmpts.pop_back();
+ 
+       if (f.empty())
+ 	{
+@@ -251,7 +261,10 @@ fs::canonical(const path& p, error_code& ec)
+ 		      else
+ 			result = result.parent_path();
+ 
+-		      cmpts.insert(cmpts.begin(), link.begin(), link.end());
++		      const auto old_sz = cmpts.size();
++		      for (auto& lc : link)
++			cmpts.push_back(lc);
++		      std::reverse(cmpts.begin() + old_sz, cmpts.end());
+ 		    }
+ 		}
+ 	    }
+@@ -313,11 +326,343 @@ namespace
+   };
+ }
+ 
++#if defined(_GLIBCXX_HAVE_SYS_STAT_H) \
++    && !defined(_GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    && defined(_GLIBCXX_HAVE_DIRENT_H) \
++    && defined(_GLIBCXX_HAVE_UNISTD_H) && !defined(__AVR__)
++namespace
++{
++  struct CopyBufGuard
++  {
++    char* ptr = nullptr;
++    bool attempted = false;
++
++    ~CopyBufGuard() noexcept { std::free(ptr); }
++
++    char* get() noexcept
++    {
++      if (!attempted)
++	{
++	  attempted = true;
++	  ptr = static_cast<char*>(std::malloc(512));
++	}
++      return ptr;
++    }
++  };
++
++  struct CopyTask
++  {
++    fs::path::string_type src;
++    fs::path::string_type dst;
++    fs::copy_options opts;
++
++    CopyTask(const fs::path::string_type& s,
++	     const fs::path::string_type& d,
++	     fs::copy_options o)
++    : src(s), dst(d), opts(o) { }
++  };
++
++  struct FsCloseDir
++  {
++    posix::DIR* dirp;
++    ~FsCloseDir() noexcept { if (dirp) posix::closedir(dirp); }
++    void close() noexcept
++    {
++      if (dirp)
++	posix::closedir(std::__exchange(dirp, nullptr));
++    }
++  };
++
++  inline void
++  join_path(fs::path::string_type& out,
++	    const fs::path::string_type& base,
++	    const char* name)
++  {
++    out = base;
++    if (!out.empty() && out.back() != '/')
++      out.push_back('/');
++    out.append(name);
++  }
++
++  [[gnu::noinline, gnu::cold]]
++  void
++  copy_entry_link_op(int op,
++		     const fs::path::string_type& src,
++		     const fs::path::string_type& dst,
++		     std::error_code& ec)
++  {
++    const fs::path p_src(src);
++    const fs::path p_dst(dst);
++    if (op == 0)
++      fs::copy_symlink(p_src, p_dst, ec);
++    else if (op == 1)
++      fs::create_symlink(p_src, p_dst, ec);
++    else
++      fs::create_hard_link(p_src, p_dst, ec);
++  }
++
++  [[gnu::noinline, gnu::cold]]
++  void
++  copy_file_into_dir(const fs::path::string_type& src,
++		     const fs::path::string_type& dst_dir,
++		     fs::copy_options options,
++		     posix::stat_type* from_st,
++		     CopyBufGuard& copy_buf,
++		     std::error_code& ec)
++  {
++    const auto slash = src.find_last_of('/');
++    const char* fname = (slash == fs::path::string_type::npos)
++			  ? src.c_str()
++			  : src.c_str() + slash + 1;
++    fs::path::string_type file_dst;
++    join_path(file_dst, dst_dir, fname);
++    char* cbuf = copy_buf.get();
++    fs::do_copy_file_buf(src.c_str(), file_dst.c_str(),
++			 fs::copy_file_options(options),
++			 from_st, nullptr, ec,
++			 cbuf, cbuf ? 512 : 0);
++  }
++
++  [[gnu::noinline]]
++  bool
++  copy_entry(const fs::path::string_type& src,
++	     const fs::path::string_type& dst,
++	     fs::copy_options options,
++	     CopyBufGuard& copy_buf,
++	     std::error_code& ec,
++	     bool& want_descend)
++  {
++    want_descend = false;
++    const bool skip_symlinks
++      = fs::is_set(options, fs::copy_options::skip_symlinks);
++    const bool create_symlinks
++      = fs::is_set(options, fs::copy_options::create_symlinks);
++    const bool copy_symlinks
++      = fs::is_set(options, fs::copy_options::copy_symlinks);
++    const bool use_lstat = create_symlinks || skip_symlinks;
++
++    fs::file_status f, t;
++    posix::stat_type from_st, to_st;
++    // _GLIBCXX_RESOLVE_LIB_DEFECTS
++    // 2681. filesystem::copy() cannot copy symlinks
++    if (use_lstat || copy_symlinks
++	? posix::lstat(src.c_str(), &from_st)
++	: posix::stat(src.c_str(), &from_st))
++      {
++	ec.assign(errno, std::generic_category());
++	return false;
++      }
++    if (use_lstat
++	? posix::lstat(dst.c_str(), &to_st)
++	: posix::stat(dst.c_str(), &to_st))
++      {
++	if (!fs::is_not_found_errno(errno))
++	  {
++	    ec.assign(errno, std::generic_category());
++	    return false;
++	  }
++	t = fs::file_status{fs::file_type::not_found};
++      }
++    else
++      t = fs::make_file_status(to_st);
++    f = fs::make_file_status(from_st);
++
++    if (fs::exists(t) && !fs::is_other(t) && !fs::is_other(f)
++	&& fs::equiv_files(src.c_str(), from_st, dst.c_str(), to_st, ec))
++      {
++	ec = std::make_error_code(std::errc::file_exists);
++	return false;
++      }
++    if (fs::is_other(f) || fs::is_other(t))
++      {
++	ec = std::make_error_code(std::errc::invalid_argument);
++	return false;
++      }
++    if (fs::is_directory(f) && fs::is_regular_file(t))
++      {
++	ec = std::make_error_code(std::errc::is_a_directory);
++	return false;
++      }
++
++    if (fs::is_symlink(f))
++      {
++	if (skip_symlinks)
++	  ec.clear();
++	else if (!fs::exists(t) && copy_symlinks)
++	  copy_entry_link_op(0, src, dst, ec);
++	else
++	  // Not clear what should be done here.
++	  // "Otherwise report an error as specified in Error reporting (7)."
++	  ec = std::make_error_code(std::errc::invalid_argument);
++      }
++    else if (fs::is_regular_file(f))
++      {
++	if (fs::is_set(options, fs::copy_options::directories_only))
++	  ec.clear();
++	else if (create_symlinks)
++	  copy_entry_link_op(1, src, dst, ec);
++	else if (fs::is_set(options, fs::copy_options::create_hard_links))
++	  copy_entry_link_op(2, src, dst, ec);
++	else if (fs::is_directory(t))
++	  copy_file_into_dir(src, dst, options, &from_st, copy_buf, ec);
++	else
++	  {
++	    auto ptr = fs::exists(t) ? &to_st : &from_st;
++	    char* cbuf = copy_buf.get();
++	    fs::do_copy_file_buf(src.c_str(), dst.c_str(),
++				 fs::copy_file_options(options),
++				 &from_st, ptr, ec,
++				 cbuf, cbuf ? 512 : 0);
++	  }
++      }
++    // _GLIBCXX_RESOLVE_LIB_DEFECTS
++    // 2682. filesystem::copy() won't create a symlink to a directory
++    else if (fs::is_directory(f) && create_symlinks)
++      ec = std::make_error_code(std::errc::is_a_directory);
++    else if (fs::is_directory(f)
++	     && (fs::is_set(options, fs::copy_options::recursive)
++		 || options == fs::copy_options::none))
++      {
++	if (!fs::exists(t))
++	  {
++#if _GLIBCXX_USE_MKDIR
++	    if (posix::mkdir(dst.c_str(), from_st.st_mode))
++	      {
++		const int err = errno;
++		if (err != EEXIST)
++		  {
++		    ec.assign(err, std::generic_category());
++		    return false;
++		  }
++		if (posix::stat(dst.c_str(), &to_st) != 0
++		    || !S_ISDIR(to_st.st_mode))
++		  {
++		    ec.assign(err, std::generic_category());
++		    return false;
++		  }
++		ec.clear();
++	      }
++#else
++	    ec = std::make_error_code(std::errc::function_not_supported);
++	    return false;
++#endif
++	  }
++	want_descend = true;
++	ec.clear();
++	return true;
++      }
++    // _GLIBCXX_RESOLVE_LIB_DEFECTS
++    // 2683. filesystem::copy() says "no effects"
++    else
++      ec.clear();
++
++    return !ec;
++  }
++  [[gnu::noinline]]
++  bool
++  read_dir_names(const char* dir_path,
++		 std::vector<fs::path::string_type>& names,
++		 std::error_code& ec)
++  {
++    names.clear();
++    FsCloseDir d{ posix::opendir(dir_path) };
++    if (!d.dirp)
++      {
++	ec.assign(errno, std::generic_category());
++	return false;
++      }
++
++    for (;;)
++      {
++	errno = 0;
++	const posix::dirent* ent = posix::readdir(d.dirp);
++	if (!ent)
++	  {
++	    const int rd_err = errno;
++	    d.close();
++	    if (rd_err != 0)
++	      {
++		ec.assign(rd_err, std::generic_category());
++		return false;
++	      }
++	    return true;
++	  }
++	const char* name = ent->d_name;
++	if (name[0] == '.'
++	    && (name[1] == '\0'
++		|| (name[1] == '.' && name[2] == '\0')))
++	  continue;
++	names.emplace_back(name);
++      }
++  }
++} // namespace
++#endif
++
+ void
+ fs::copy(const path& from, const path& to, copy_options options,
+ 	 error_code& ec)
+ {
+-#ifdef _GLIBCXX_HAVE_SYS_STAT_H
++#if defined(_GLIBCXX_HAVE_SYS_STAT_H) \
++    && !defined(_GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    && defined(_GLIBCXX_HAVE_DIRENT_H) \
++    && defined(_GLIBCXX_HAVE_UNISTD_H) && !defined(__AVR__)
++  CopyBufGuard copy_buf;
++  bool want_descend = false;
++  if (!copy_entry(from.native(), to.native(), options, copy_buf, ec,
++		  want_descend))
++    return;
++  if (!want_descend)
++    {
++      ec.clear();
++      return;
++    }
++
++  copy_options root_child_opts = options;
++  if (!is_set(root_child_opts, copy_options::recursive))
++    root_child_opts |= static_cast<copy_options>(4096);
++
++  std::vector<CopyTask> queue;
++  queue.emplace_back(from.native(), to.native(), root_child_opts);
++
++  std::vector<path::string_type> names;
++  path::string_type cur_src, cur_dst;
++
++  while (!queue.empty())
++    {
++      cur_src = std::move(queue.back().src);
++      cur_dst = std::move(queue.back().dst);
++      const copy_options cur_opts = queue.back().opts;
++      queue.pop_back();
++
++      if (!read_dir_names(cur_src.c_str(), names, ec))
++	return;
++
++      if (!cur_src.empty() && cur_src.back() != '/')
++	cur_src.push_back('/');
++      const auto src_prefix_len = cur_src.size();
++
++      if (!cur_dst.empty() && cur_dst.back() != '/')
++	cur_dst.push_back('/');
++      const auto dst_prefix_len = cur_dst.size();
++
++      for (const auto& name : names)
++	{
++	  cur_src.resize(src_prefix_len);
++	  cur_src.append(name);
++	  cur_dst.resize(dst_prefix_len);
++	  cur_dst.append(name);
++
++	  bool sub_descend = false;
++	  if (!copy_entry(cur_src, cur_dst, cur_opts, copy_buf, ec,
++			  sub_descend))
++	    return;
++	  if (sub_descend)
++	    queue.emplace_back(cur_src, cur_dst, cur_opts);
++	}
++    }
++
++  ec.clear();
++#elif defined(_GLIBCXX_HAVE_SYS_STAT_H)
+   const bool skip_symlinks = is_set(options, copy_options::skip_symlinks);
+   const bool create_symlinks = is_set(options, copy_options::create_symlinks);
+   const bool copy_symlinks = is_set(options, copy_options::copy_symlinks);
+@@ -512,7 +857,7 @@ fs::create_directories(const path& p, error_code& ec)
+   __glibcxx_assert(st.type() == file_type::not_found);
+   // !exists(p) so there must be at least one non-existent component in p.
+ 
+-  std::stack<path> missing;
++  std::vector<path> missing;
+   path pp = p;
+ 
+   // Strip any trailing slash
+@@ -526,13 +871,13 @@ fs::create_directories(const path& p, error_code& ec)
+ 	pp = pp.parent_path();
+       else
+ 	{
+-	  missing.push(std::move(pp));
++	  missing.push_back(std::move(pp));
+ 	  if (missing.size() > 1000) // sanity check
+ 	    {
+ 	      ec = std::make_error_code(std::errc::filename_too_long);
+ 	      return false;
+ 	    }
+-	  pp = missing.top().parent_path();
++	  pp = missing.back().parent_path();
+ 	}
+ 
+       if (pp.empty())
+@@ -560,11 +905,11 @@ fs::create_directories(const path& p, error_code& ec)
+   bool created;
+   do
+     {
+-      const path& top = missing.top();
++      const path& top = missing.back();
+       created = create_directory(top, ec);
+       if (ec)
+ 	return false;
+-      missing.pop();
++      missing.pop_back();
+     }
+   while (!missing.empty());
+ 
+@@ -873,6 +1218,18 @@ fs::equiv_files([[maybe_unused]] const char_type* p1, const stat_type& st1,
  {
  #if ! _GLIBCXX_FILESYSTEM_IS_WINDOWS
    // For POSIX the device ID and inode number uniquely identify a file.
@@ -72,7 +538,7 @@ index 454962c..804ea72 100644
    return st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino;
  #else
    // For Windows st_ino is not set, so can't be used to distinguish files.
-@@ -1308,6 +1319,15 @@ fs::remove(const path& p, error_code& ec) noexcept
+@@ -1308,6 +1665,15 @@ fs::remove(const path& p, error_code& ec) noexcept
        ec.clear();
        return true;
      }
@@ -88,8 +554,198 @@ index 454962c..804ea72 100644
    else if (errno == ENOENT)
      ec.clear();
    else
+@@ -1316,6 +1682,181 @@ fs::remove(const path& p, error_code& ec) noexcept
+   return false;
+ }
+ 
++#if !defined(_GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    && defined(_GLIBCXX_HAVE_DIRENT_H) \
++    && defined(_GLIBCXX_HAVE_UNISTD_H) && !defined(__AVR__)
++namespace
++{
++  std::uintmax_t
++  remove_all_impl(const fs::path& p, std::error_code& ec)
++  {
++    posix::stat_type st;
++    if (posix::lstat(p.c_str(), &st))
++      {
++	const int err = errno;
++	if (fs::is_not_found_errno(err))
++	  {
++	    ec.clear();
++	    return 0;
++	  }
++	ec.assign(err, std::generic_category());
++	return static_cast<std::uintmax_t>(-1);
++      }
++    if (!S_ISDIR(st.st_mode))
++      {
++	if (::unlink(p.c_str()) == 0)
++	  {
++	    ec.clear();
++	    return 1;
++	  }
++	if (errno == ENOENT)
++	  {
++	    ec.clear();
++	    return 0;
++	  }
++	ec.assign(errno, std::generic_category());
++	return static_cast<std::uintmax_t>(-1);
++      }
++
++    struct Frame
++    {
++      fs::path::string_type dir;
++      bool expanded;
++
++      Frame(const fs::path::string_type& d, bool e)
++      : dir(d), expanded(e) { }
++    };
++    struct ChildEntry
++    {
++      fs::path::string_type name;
++      bool is_dir;
++
++      ChildEntry(const char* n, bool d)
++      : name(n), is_dir(d) { }
++    };
++
++    std::vector<Frame> stack;
++    stack.emplace_back(p.native(), false);
++    std::uintmax_t count = 0;
++
++    std::vector<ChildEntry> children;
++    fs::path::string_type child_path;
++
++    while (!stack.empty())
++      {
++	if (stack.back().expanded)
++	  {
++	    child_path = std::move(stack.back().dir);
++	    stack.pop_back();
++	    if (::rmdir(child_path.c_str()) == 0)
++	      ++count;
++	    else if (errno != ENOENT)
++	      {
++		ec.assign(errno, std::generic_category());
++		return static_cast<std::uintmax_t>(-1);
++	      }
++	    continue;
++	  }
++
++	stack.back().expanded = true;
++	child_path = stack.back().dir;
++	if (!child_path.empty() && child_path.back() != '/')
++	  child_path.push_back('/');
++	const auto prefix_len = child_path.size();
++
++	children.clear();
++	{
++	  FsCloseDir d{ posix::opendir(stack.back().dir.c_str()) };
++	  if (!d.dirp)
++	    {
++	      if (errno == ENOENT)
++		continue;
++	      ec.assign(errno, std::generic_category());
++	      return static_cast<std::uintmax_t>(-1);
++	    }
++
++	  for (;;)
++	    {
++	      errno = 0;
++	      const posix::dirent* ent = posix::readdir(d.dirp);
++	      if (!ent)
++		{
++		  const int rd_err = errno;
++		  d.close();
++		  if (rd_err != 0)
++		    {
++		      ec.assign(rd_err, std::generic_category());
++		      return static_cast<std::uintmax_t>(-1);
++		    }
++		  break;
++		}
++	      const char* name = ent->d_name;
++	      if (name[0] == '.'
++		  && (name[1] == '\0'
++		      || (name[1] == '.' && name[2] == '\0')))
++		continue;
++
++	      bool is_dir = false;
++#ifdef _GLIBCXX_HAVE_STRUCT_DIRENT_D_TYPE
++	      if (ent->d_type == DT_DIR)
++		is_dir = true;
++	      else if (ent->d_type == DT_UNKNOWN)
++#endif
++		{
++		  child_path.resize(prefix_len);
++		  child_path.append(name);
++		  if (posix::lstat(child_path.c_str(), &st) != 0)
++		    {
++		      if (errno == ENOENT)
++			continue;
++		      const int st_err = errno;
++		      d.close();
++		      ec.assign(st_err, std::generic_category());
++		      return static_cast<std::uintmax_t>(-1);
++		    }
++		  is_dir = S_ISDIR(st.st_mode);
++		}
++	      children.emplace_back(name, is_dir);
++	    }
++	}
++
++	for (const auto& ch : children)
++	  {
++	    child_path.resize(prefix_len);
++	    child_path.append(ch.name);
++	    if (ch.is_dir)
++	      stack.emplace_back(child_path, false);
++	    else if (::unlink(child_path.c_str()) == 0)
++	      ++count;
++	    else if (errno != ENOENT)
++	      {
++		ec.assign(errno, std::generic_category());
++		return static_cast<std::uintmax_t>(-1);
++	      }
++	  }
++      }
++
++    ec.clear();
++    return count;
++  }
++} // namespace
++
++std::uintmax_t
++fs::remove_all(const path& p)
++{
++  error_code ec;
++  const uintmax_t count = remove_all_impl(p, ec);
++  if (ec)
++    _GLIBCXX_THROW_OR_ABORT(filesystem_error("cannot remove all", p, ec));
++  return count;
++}
++
++std::uintmax_t
++fs::remove_all(const path& p, error_code& ec)
++{
++  return remove_all_impl(p, ec);
++}
++#else
+ std::uintmax_t
+ fs::remove_all(const path& p)
+ {
+@@ -1407,6 +1948,7 @@ fs::remove_all(const path& p, error_code& ec)
+     return count + last;
+   return -1;
+ }
++#endif
+ 
+ void
+ fs::rename(const path& from, const path& to)
 diff --git a/libstdc++-v3/src/c++17/fs_path.cc b/libstdc++-v3/src/c++17/fs_path.cc
-index 763d560..2c56c3a 100644
+index 763d5609..2c56c3a5 100644
 --- a/libstdc++-v3/src/c++17/fs_path.cc
 +++ b/libstdc++-v3/src/c++17/fs_path.cc
 @@ -2016,7 +2016,7 @@ path::string_type
@@ -102,9 +758,18 @@ index 763d560..2c56c3a 100644
    basic_string<wchar_t> __ws;
    if (!__str_codecvt_in_all(__first, __last, __ws, __cvt))
 diff --git a/libstdc++-v3/src/filesystem/dir-common.h b/libstdc++-v3/src/filesystem/dir-common.h
-index 7108255..e2be139 100644
+index 71082558..82768008 100644
 --- a/libstdc++-v3/src/filesystem/dir-common.h
 +++ b/libstdc++-v3/src/filesystem/dir-common.h
+@@ -149,7 +149,7 @@ struct _Dir_base
+       ec.assign(errno, std::generic_category());
+   }
+ 
+-  _Dir_base(_Dir_base&& d) : dirp(std::exchange(d.dirp, nullptr)) { }
++  _Dir_base(_Dir_base&& d) noexcept : dirp(std::exchange(d.dirp, nullptr)) { }
+ 
+   _Dir_base& operator=(_Dir_base&&) = delete;
+ 
 @@ -272,20 +272,30 @@ get_file_type(const std::filesystem::__gnu_posix::dirent& d [[gnu::unused]])
  #ifdef _GLIBCXX_HAVE_STRUCT_DIRENT_D_TYPE
    switch (d.d_type)
@@ -137,10 +802,31 @@ index 7108255..e2be139 100644
      return file_type::unknown;
    default:
 diff --git a/libstdc++-v3/src/filesystem/ops-common.h b/libstdc++-v3/src/filesystem/ops-common.h
-index 304d589..84b82bf 100644
+index 304d5896..cf1890bd 100644
 --- a/libstdc++-v3/src/filesystem/ops-common.h
 +++ b/libstdc++-v3/src/filesystem/ops-common.h
-@@ -48,7 +48,6 @@
+@@ -26,6 +26,7 @@
+ #define _GLIBCXX_OPS_COMMON_H 1
+ 
+ #include <chrono>
++#include <cstdlib>
+ #include <bits/move.h> // std::__exchange
+ 
+ #ifdef _GLIBCXX_HAVE_UNISTD_H
+@@ -42,13 +43,19 @@
+ # include <utime.h> // utime
+ #endif
+ 
++#if !defined(_GLIBCXX_FILESYSTEM_IS_WINDOWS) && defined(_GLIBCXX_HAVE_DIRENT_H)
++# ifdef _GLIBCXX_HAVE_SYS_TYPES_H
++#  include <sys/types.h>
++# endif
++# include <dirent.h>
++#endif
++
+ #ifdef _GLIBCXX_FILESYSTEM_IS_WINDOWS
+ # include <wchar.h>
+ #endif
  
  #ifdef NEED_DO_COPY_FILE
  # include <filesystem>
@@ -148,7 +834,120 @@ index 304d589..84b82bf 100644
  # ifdef _GLIBCXX_USE_COPY_FILE_RANGE
  #  include <unistd.h> // copy_file_range
  # endif
-@@ -627,27 +626,43 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+@@ -191,6 +198,13 @@ namespace __gnu_posix
+ #  endif
+ # endif
+   using ::mode_t;
++# ifdef _GLIBCXX_HAVE_DIRENT_H
++  using DIR = ::DIR;
++  typedef struct ::dirent dirent;
++  using ::opendir;
++  using ::readdir;
++  using ::closedir;
++# endif
+ # if _GLIBCXX_USE_CHMOD
+   using ::chmod;
+ # endif
+@@ -317,6 +331,14 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+ 	       stat_type* from_st, stat_type* to_st,
+ 	       std::error_code& ec) noexcept;
+ 
++  [[gnu::visibility("hidden")]]
++  bool
++  do_copy_file_buf(const char_type* from, const char_type* to,
++		   std::filesystem::copy_options_existing_file options,
++		   stat_type* from_st, stat_type* to_st,
++		   std::error_code& ec,
++		   char* copy_buf, std::size_t copy_buf_sz) noexcept;
++
+   void
+   do_space(const char_type* pathname,
+ 	   uintmax_t& capacity, uintmax_t& free, uintmax_t& available,
+@@ -432,11 +454,63 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+   }
+ #endif
+ 
++  static bool
++  do_copy_fd(int in_fd, int out_fd, char* buf, std::size_t buf_sz,
++	     std::error_code& ec) noexcept
++  {
++    for (;;)
++      {
++	ssize_t r;
++	do
++	  r = ::read(in_fd, buf, buf_sz);
++	while (r < 0 && errno == EINTR);
++
++	if (r == 0)
++	  return true;
++	if (r < 0)
++	  {
++	    ec.assign(errno, std::generic_category());
++	    return false;
++	  }
++
++	ssize_t off = 0;
++	while (off < r)
++	  {
++	    ssize_t w = ::write(out_fd, buf + off,
++				static_cast<std::size_t>(r - off));
++	    if (w < 0)
++	      {
++		if (errno == EINTR)
++		  continue;
++		ec.assign(errno, std::generic_category());
++		return false;
++	      }
++	    if (w == 0)
++	      {
++		ec = std::make_error_code(std::errc::io_error);
++		return false;
++	      }
++	    off += w;
++	  }
++      }
++  }
++
++  [[gnu::noinline, gnu::cold]]
++  static bool
++  do_copy_fd_stack_fallback(int in_fd, int out_fd,
++			     std::error_code& ec) noexcept
++  {
++    char fallback[64];
++    return do_copy_fd(in_fd, out_fd, fallback, sizeof(fallback), ec);
++  }
++
++  [[gnu::visibility("hidden")]]
+   bool
+-  do_copy_file(const char_type* from, const char_type* to,
+-	       std::filesystem::copy_options_existing_file options,
+-	       stat_type* from_st, stat_type* to_st,
+-	       std::error_code& ec) noexcept
++  do_copy_file_buf(const char_type* from, const char_type* to,
++		   std::filesystem::copy_options_existing_file options,
++		   stat_type* from_st, stat_type* to_st,
++		   std::error_code& ec,
++		   char* copy_buf, std::size_t copy_buf_sz) noexcept
+   {
+     namespace fs = std::filesystem;
+     namespace posix = fs::__gnu_posix;
+@@ -550,7 +624,15 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+       oflag |= O_TRUNC;
+     else
+       oflag |= O_EXCL;
++#if (defined _GLIBCXX_USE_FCHMOD && ! defined _GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    || (defined _GLIBCXX_USE_FCHMODAT && ! defined _GLIBCXX_FILESYSTEM_IS_WINDOWS) \
++    || defined _GLIBCXX_USE_CHMOD \
++    || defined _GLIBCXX_FILESYSTEM_IS_WINDOWS
+     CloseFD out = { posix::open(to, oflag, S_IWUSR) };
++#else
++    CloseFD out = { posix::open(to, oflag,
++				S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH) };
++#endif
+     if (out.fd == -1)
+       {
+ 	if (errno == EEXIST && options.skip)
+@@ -627,27 +709,29 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
  	return true;
        }
  
@@ -173,43 +972,46 @@ index 304d589..84b82bf 100644
 -	}
 -
 -    if (!sbout.close() || !sbin.close())
-+    char buf[256];
-+    for (;;)
++    struct FreeGuard
++    {
++      char* p = nullptr;
++      ~FreeGuard() noexcept { std::free(p); }
++    } alloc_buf;
++
++    char* active_buf = copy_buf;
++    std::size_t active_sz = copy_buf_sz;
++    if (active_buf == nullptr || active_sz == 0)
 +      {
-+	ssize_t r;
-+	do
-+	  r = ::read(in.fd, buf, sizeof(buf));
-+	while (r < 0 && errno == EINTR);
-+
-+	if (r == 0)
-+	  break;
-+	if (r < 0)
-+	  {
-+	    ec.assign(errno, std::generic_category());
-+	    return false;
-+	  }
-+
-+	ssize_t off = 0;
-+	while (off < r)
-+	  {
-+	    ssize_t w = ::write(out.fd, buf + off, static_cast<size_t>(r - off));
-+	    if (w < 0)
-+	      {
-+		if (errno == EINTR)
-+		  continue;
-+		ec.assign(errno, std::generic_category());
-+		return false;
-+	      }
-+	    if (w == 0)
-+	      {
-+		ec = std::make_error_code(std::errc::io_error);
-+		return false;
-+	      }
-+	    off += w;
-+	  }
++	alloc_buf.p = static_cast<char*>(std::malloc(512));
++	active_buf = alloc_buf.p;
++	active_sz = 512;
 +      }
++
++    const bool copy_ok = (active_buf != nullptr)
++      ? do_copy_fd(in.fd, out.fd, active_buf, active_sz, ec)
++      : do_copy_fd_stack_fallback(in.fd, out.fd, ec);
++
++    if (!copy_ok)
++      return false;
 +
 +    if (!out.close() || !in.close())
        {
  	ec.assign(errno, std::generic_category());
  	return false;
+@@ -655,6 +731,16 @@ _GLIBCXX_BEGIN_NAMESPACE_FILESYSTEM
+     ec.clear();
+     return true;
+   }
++
++  bool
++  do_copy_file(const char_type* from, const char_type* to,
++	       std::filesystem::copy_options_existing_file options,
++	       stat_type* from_st, stat_type* to_st,
++	       std::error_code& ec) noexcept
++  {
++    return do_copy_file_buf(from, to, options, from_st, to_st, ec,
++			    nullptr, 0);
++  }
+ #endif // NEED_DO_COPY_FILE
+ 
+ #ifdef NEED_DO_SPACE
