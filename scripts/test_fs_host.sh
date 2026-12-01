@@ -1060,11 +1060,28 @@ void test_group_4_create_directories(const fs::path& root) {
   assert(threw);
 }
 
+void diag_ec_clear(const char* label, const std::error_code& ec) {
+  if (ec) {
+    std::fprintf(stderr, "%s: unexpected ec=%d (%s)\n",
+                 label, ec.value(), ec.message().c_str());
+  }
+}
+
+void diag_ec_expected(const char* label, const std::error_code& ec, std::errc expected) {
+  if (ec != expected) {
+    const std::error_code exp_ec = std::make_error_code(expected);
+    std::fprintf(stderr, "%s: ec=%d (%s), expected=%d (%s)\n",
+                 label, ec.value(), ec.message().c_str(),
+                 exp_ec.value(), exp_ec.message().c_str());
+  }
+}
+
 void test_group_5_canonical(const fs::path& root) {
   std::printf("[group 5] Testing fs::canonical & fs::weakly_canonical...\n");
   const fs::path g = root / "g5_canon";
   std::error_code ec;
   fs::create_directories(g / "d1/d2", ec);
+  diag_ec_clear("g5 create_directories(d1/d2)", ec);
   assert(!ec);
   write_bytes(g / "d1/d2/file", 8, 0x12);
   make_symlink(fs::path("d1/d2/file"), g / "rel_link");
@@ -1073,37 +1090,75 @@ void test_group_5_canonical(const fs::path& root) {
   make_symlink(g / "loop_a", g / "loop_b");
 
   const fs::path expected_file = fs::canonical(g / "d1/d2/file", ec);
+  diag_ec_clear("g5 canonical(d1/d2/file)", ec);
   assert(!ec);
 
   // . / .. and .. past /
-  assert(fs::canonical(g / "d1/./d2/../d2/file", ec) == expected_file);
+  const fs::path dotdot_file = fs::canonical(g / "d1/./d2/../d2/file", ec);
+  diag_ec_clear("g5 canonical(d1/./d2/../d2/file)", ec);
+  if (dotdot_file != expected_file) {
+    std::fprintf(stderr, "g5 canonical(d1/./d2/../d2/file): got='%s', expected='%s'\n",
+                 dotdot_file.c_str(), expected_file.c_str());
+  }
+  assert(dotdot_file == expected_file);
   assert(!ec);
-  assert(fs::canonical(fs::path("/../../.."), ec) == fs::path("/"));
+
+  const fs::path root_norm = fs::canonical(fs::path("/../../.."), ec);
+  diag_ec_clear("g5 canonical(/../../..)", ec);
+  if (root_norm != fs::path("/")) {
+    std::fprintf(stderr, "g5 canonical(/../../..): got='%s', expected='/'\n",
+                 root_norm.c_str());
+  }
+  assert(root_norm == fs::path("/"));
   assert(!ec);
 
   // /regular_file/. -> not_a_directory
   (void)fs::canonical(g / "d1/d2/file/.", ec);
+  diag_ec_expected("g5 canonical(d1/d2/file/.)", ec, std::errc::not_a_directory);
   assert(ec == std::errc::not_a_directory);
 
   // Multi-component relative & absolute symlinks (catches forward-vs-reverse vector bugs)
-  assert(fs::canonical(g / "rel_link", ec) == expected_file);
+  const fs::path rel_canon = fs::canonical(g / "rel_link", ec);
+  diag_ec_clear("g5 canonical(rel_link)", ec);
+  if (rel_canon != expected_file) {
+    std::fprintf(stderr, "g5 canonical(rel_link): got='%s', expected='%s'\n",
+                 rel_canon.c_str(), expected_file.c_str());
+  }
+  assert(rel_canon == expected_file);
   assert(!ec);
-  assert(fs::canonical(g / "abs_link", ec) == expected_file);
+
+  const fs::path abs_canon = fs::canonical(g / "abs_link", ec);
+  diag_ec_clear("g5 canonical(abs_link)", ec);
+  if (abs_canon != expected_file) {
+    std::fprintf(stderr, "g5 canonical(abs_link): got='%s', expected='%s'\n",
+                 abs_canon.c_str(), expected_file.c_str());
+  }
+  assert(abs_canon == expected_file);
   assert(!ec);
 
   // Symlink loop -> ELOOP
   (void)fs::canonical(g / "loop_a", ec);
+  diag_ec_expected("g5 canonical(loop_a)", ec, std::errc::too_many_symbolic_link_levels);
   assert(ec == std::errc::too_many_symbolic_link_levels);
 
   // Missing path -> ENOENT
   (void)fs::canonical(g / "d1/missing", ec);
+  diag_ec_expected("g5 canonical(d1/missing)", ec, std::errc::no_such_file_or_directory);
   assert(ec == std::errc::no_such_file_or_directory);
 
   // weakly_canonical with symlinks + .. + nonexistent tail
   make_symlink(fs::path("d1/d2"), g / "dir_link");
   const fs::path wk = fs::weakly_canonical(g / "dir_link/../d2/nonexistent/tail", ec);
+  diag_ec_clear("g5 weakly_canonical(dir_link/../d2/nonexistent/tail)", ec);
   assert(!ec);
-  assert(wk == (fs::canonical(g / "d1/d2", ec) / "nonexistent/tail"));
+  const fs::path wk_expected = fs::canonical(g / "d1/d2", ec) / "nonexistent/tail";
+  diag_ec_clear("g5 canonical(d1/d2) for weakly_canonical", ec);
+  assert(!ec);
+  if (wk != wk_expected) {
+    std::fprintf(stderr, "g5 weakly_canonical mismatch: got='%s', expected='%s'\n",
+                 wk.c_str(), wk_expected.c_str());
+  }
+  assert(wk == wk_expected);
 }
 
 void test_group_6_recursive_dir_iter(const fs::path& root) {
@@ -1115,12 +1170,15 @@ void test_group_6_recursive_dir_iter(const fs::path& root) {
   for (int d = 1; d <= 12; ++d) {
     cur /= ("n" + std::to_string(d));
     fs::create_directories(cur, ec);
+    diag_ec_clear("g6 create_directories(cur)", ec);
     assert(!ec);
     ++expected_entries;
     write_bytes(cur / "f.txt", 4, static_cast<unsigned char>(d));
     ++expected_entries;
   }
   fs::create_directories(g / "skip_me/inner", ec);
+  diag_ec_clear("g6 create_directories(skip_me/inner)", ec);
+  assert(!ec);
   write_bytes(g / "skip_me/inner/hidden.txt", 4, 0x77);
   expected_entries += 1; // skip_me itself when recursion disabled
 
@@ -1138,6 +1196,13 @@ void test_group_6_recursive_dir_iter(const fs::path& root) {
         saw_inner = true;
       }
     }
+    diag_ec_clear("g6 recursive_directory_iterator loop", ec);
+    if (saw_inner || seen != expected_entries || g_opendir_calls == 0) {
+      std::fprintf(stderr,
+                   "g6 rdi mismatch: ec=%d (%s) saw_inner=%d seen=%zu expected=%zu opendir_calls=%zu\n",
+                   ec.value(), ec.message().c_str(),
+                   saw_inner ? 1 : 0, seen, expected_entries, g_opendir_calls);
+    }
     assert(!ec);
     assert(!saw_inner);
     assert(seen == expected_entries);
@@ -1148,19 +1213,32 @@ void test_group_6_recursive_dir_iter(const fs::path& root) {
   {
     InvariantScope scope(false);
     fs::recursive_directory_iterator it(g / "n1", ec), end;
+    diag_ec_clear("g6 rdi(n1) init", ec);
     assert(!ec);
     bool popped = false;
     while (!ec && it != end) {
       if (it.depth() >= 3) {
         const int before = it.depth();
         it.pop(ec);
+        diag_ec_clear("g6 rdi.pop", ec);
         assert(!ec);
+        if (it != end && it.depth() >= before) {
+          std::fprintf(stderr, "g6 rdi.pop depth check failed: after=%d before=%d\n",
+                       it.depth(), before);
+        }
         assert(it == end || it.depth() < before);
         popped = true;
         break;
       }
       it.increment(ec);
+      diag_ec_clear("g6 rdi.increment", ec);
     }
+    if (ec || !popped) {
+      std::fprintf(stderr, "g6 pop loop failed: ec=%d (%s) popped=%d at_end=%d\n",
+                   ec.value(), ec.message().c_str(),
+                   popped ? 1 : 0, (it == end) ? 1 : 0);
+    }
+    assert(!ec);
     assert(popped);
   }
 }

@@ -88,6 +88,15 @@ index 454962c7..1e8c5487 100644
  #ifdef _GLIBCXX_HAVE_FCNTL_H
  # include <fcntl.h>  // AT_FDCWD, AT_SYMLINK_NOFOLLOW
  #endif
+@@ -192,7 +198,7 @@ fs::canonical(const path& p, error_code& ec)
+     }
+ #endif
+ 
+-  if (!exists(pa, ec))
++  if (!exists(status(pa, ec)) || ec)
+     {
+       if (!ec)
+ 	ec = make_error_code(std::errc::no_such_file_or_directory);
 @@ -202,16 +208,20 @@ fs::canonical(const path& p, error_code& ec)
  
    result = pa.root_path();
